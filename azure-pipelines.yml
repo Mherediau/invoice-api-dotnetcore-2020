@@ -1,0 +1,203 @@
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    exclude:
+      - README.md
+      - docs/**
+
+variables:
+  buildConfiguration: "Release"
+  dotnetVersion: "3.1.x"
+  azureSubscription: "InvoiceAPI-Azure-Connection"
+  webAppName: "invoiceapi-webapp"
+  resourceGroupName: "invoiceapi-rg"
+  sqlServerName: "invoiceapi-sqlserver"
+  sqlDatabaseName: "InvoiceDB"
+
+stages:
+  - stage: Build
+    displayName: "Build and Test"
+    jobs:
+      - job: Build
+        displayName: "Build Job"
+        pool:
+          vmImage: "ubuntu-latest"
+
+        steps:
+          - task: UseDotNet@2
+            displayName: "Install .NET Core SDK"
+            inputs:
+              version: $(dotnetVersion)
+              packageType: sdk
+
+          - task: DotNetCoreCLI@2
+            displayName: "Restore NuGet Packages"
+            inputs:
+              command: "restore"
+              projects: "**/*.csproj"
+              feedsToUse: "select"
+
+          - task: DotNetCoreCLI@2
+            displayName: "Build Solution"
+            inputs:
+              command: "build"
+              projects: "**/*.csproj"
+              arguments: "--configuration $(buildConfiguration) --no-restore"
+
+          - task: DotNetCoreCLI@2
+            displayName: "Run Unit Tests"
+            inputs:
+              command: "test"
+              projects: "**/*Tests/*.csproj"
+              arguments: '--configuration $(buildConfiguration) --no-build --collect:"XPlat Code Coverage"'
+              publishTestResults: true
+
+          - task: PublishCodeCoverageResults@1
+            displayName: "Publish Code Coverage"
+            inputs:
+              codeCoverageTool: "Cobertura"
+              summaryFileLocation: "$(Agent.TempDirectory)/**/*coverage.cobertura.xml"
+
+          - task: DotNetCoreCLI@2
+            displayName: "Publish Application"
+            inputs:
+              command: "publish"
+              publishWebProjects: true
+              arguments: "--configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory)"
+              zipAfterPublish: true
+
+          - task: PublishBuildArtifacts@1
+            displayName: "Publish Artifacts"
+            inputs:
+              PathtoPublish: "$(Build.ArtifactStagingDirectory)"
+              ArtifactName: "drop"
+              publishLocation: "Container"
+
+  - stage: DeployDev
+    displayName: "Deploy to Development"
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+    jobs:
+      - deployment: DeployDev
+        displayName: "Deploy to Dev Environment"
+        environment: "Development"
+        pool:
+          vmImage: "ubuntu-latest"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureWebApp@1
+                  displayName: "Deploy to Azure App Service (Dev)"
+                  inputs:
+                    azureSubscription: $(azureSubscription)
+                    appType: "webApp"
+                    appName: "$(webAppName)-dev"
+                    package: "$(Pipeline.Workspace)/drop/**/*.zip"
+                    deploymentMethod: "auto"
+
+                - task: AzureAppServiceSettings@1
+                  displayName: "Update App Settings (Dev)"
+                  inputs:
+                    azureSubscription: $(azureSubscription)
+                    appName: "$(webAppName)-dev"
+                    resourceGroupName: "$(resourceGroupName)-dev"
+                    appSettings: |
+                      [
+                        {
+                          "name": "ASPNETCORE_ENVIRONMENT",
+                          "value": "Development",
+                          "slotSetting": false
+                        }
+                      ]
+
+  - stage: DeployProd
+    displayName: "Deploy to Production"
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployProd
+        displayName: "Deploy to Production Environment"
+        environment: "Production"
+        pool:
+          vmImage: "ubuntu-latest"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  displayName: "Run Database Migrations"
+                  inputs:
+                    azureSubscription: $(azureSubscription)
+                    scriptType: "bash"
+                    scriptLocation: "inlineScript"
+                    inlineScript: |
+                      echo "Running EF Core migrations..."
+                      dotnet ef database update --project InvoiceAPI.Infrastructure --startup-project InvoiceAPI.Web
+
+                - task: AzureWebApp@1
+                  displayName: "Deploy to Azure App Service (Prod)"
+                  inputs:
+                    azureSubscription: $(azureSubscription)
+                    appType: "webApp"
+                    appName: "$(webAppName)"
+                    package: "$(Pipeline.Workspace)/drop/**/*.zip"
+                    deploymentMethod: "auto"
+                    deployToSlotOrASE: true
+                    slotName: "staging"
+
+                - task: AzureAppServiceManage@0
+                  displayName: "Swap Staging to Production"
+                  inputs:
+                    azureSubscription: $(azureSubscription)
+                    action: "Swap Slots"
+                    webAppName: "$(webAppName)"
+                    resourceGroupName: "$(resourceGroupName)"
+                    sourceSlot: "staging"
+                    targetSlot: "production"
+
+                - task: AzureAppServiceSettings@1
+                  displayName: "Update App Settings (Prod)"
+                  inputs:
+                    azureSubscription: $(azureSubscription)
+                    appName: "$(webAppName)"
+                    resourceGroupName: "$(resourceGroupName)"
+                    appSettings: |
+                      [
+                        {
+                          "name": "ASPNETCORE_ENVIRONMENT",
+                          "value": "Production",
+                          "slotSetting": false
+                        },
+                        {
+                          "name": "WEBSITE_TIME_ZONE",
+                          "value": "UTC",
+                          "slotSetting": false
+                        }
+                      ]
+
+  - stage: RunTests
+    displayName: "Integration and Smoke Tests"
+    dependsOn: DeployProd
+    condition: succeeded()
+    jobs:
+      - job: IntegrationTests
+        displayName: "Run Integration Tests"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: DotNetCoreCLI@2
+            displayName: "Run Integration Tests"
+            inputs:
+              command: "test"
+              projects: "**/*IntegrationTests/*.csproj"
+              arguments: "--configuration $(buildConfiguration)"
+
+          - script: |
+              echo "Running smoke tests against production..."
+              curl -f https://$(webAppName).azurewebsites.net/health || exit 1
+              curl -f https://$(webAppName).azurewebsites.net/api/invoices/health || exit 1
+            displayName: "Smoke Test - Health Checks"
